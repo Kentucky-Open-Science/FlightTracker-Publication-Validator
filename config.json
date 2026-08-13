@@ -17,6 +17,12 @@
                 "icon": "fas fa-file-export",
                 "url": "pages/custom_export.php",
                 "show-header-and-footer": true
+            },
+            {
+                "name": "Cohort Diagnostics",
+                "icon": "fas fa-stethoscope",
+                "url": "pages/diagnostics.php",
+                "show-header-and-footer": true
             }
         ]
     },
@@ -26,6 +32,18 @@
             "name": "Input the Instrument name for the validation form.",
             "required": true,
             "type": "text"
+        },
+        {
+            "key": "identifier_field",
+            "name": "Field name in <b>this</b> project holding the user's institutional ID. Defaults to \"linkblue\".",
+            "required": false,
+            "type": "text"
+        },
+        {
+            "key": "debug_diagnostics",
+            "name": "Return detailed cohort error messages to the survey page. <b>Development only</b> &mdash; the survey endpoint is reachable without logging in.",
+            "required": false,
+            "type": "checkbox"
         },
         {
             "key": "api-key-desc",
@@ -52,6 +70,9 @@
     ],
     "no-auth-pages": [
         "custom_export"
+    ],
+    "no-auth-ajax-actions": [
+        "get-citations"
     ],
     "include-authors-in-api-info": true,
     "api-actions": {

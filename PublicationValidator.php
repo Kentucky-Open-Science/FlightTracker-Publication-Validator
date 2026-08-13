@@ -4,9 +4,6 @@ namespace UKModules\PublicationValidator;
 use ExternalModules\AbstractExternalModule;
 use REDCap;
 
-use GuzzleHttp\Client;
-use GuzzleHttp\Exception\RequestException;
-
 class PublicationValidator extends AbstractExternalModule {
     function getRedcapApiUrl() {
         // Construct the API URL dynamically
@@ -72,58 +69,624 @@ class PublicationValidator extends AbstractExternalModule {
         return $records;
     }
 
-    // Rewritten with Guzzle for a cleaner look
     function getCitationsByUserID($payload, $token) {
-        ?>
-        <script>
-            console.log('hit citations by userid endpoint')
-        </script>
-        <?php
-
-        $userID = $payload['user_id'] ?? '';
+        $userID = trim((string)($payload['user_id'] ?? ''));
         if ($userID === '') {
             return $this->framework->apiErrorResponse("Must specify 'user_id'!", 400);
         }
 
+        return $this->fetchCitations($userID);
+    }
+
+    /* ------------------------------------------------------------------ *
+     *  Citation retrieval
+     *
+     *  All of this runs server side. The cohort API tokens used to be echoed
+     *  into the survey page and the API was called straight from the browser,
+     *  which meant every survey respondent could read the tokens out of the
+     *  page source and export those projects themselves.
+     * ------------------------------------------------------------------ */
+
+    /** Configured cohort API tokens, with blank repeat instances discarded. */
+    private function getCohortTokens() {
+        $tokens = $this->getProjectSetting('cohort-api-key');
+
+        if (empty($tokens)) {
+            return [];
+        }
+        if (!is_array($tokens)) {
+            $tokens = [$tokens];
+        }
+
+        $clean = [];
+        foreach ($tokens as $token) {
+            $token = trim((string)$token);
+            // A repeat instance saved with an empty key would otherwise produce a
+            // guaranteed API failure on every survey load.
+            if ($token !== '') {
+                $clean[] = $token;
+            }
+        }
+
+        return array_values(array_unique($clean));
+    }
+
+    /** The local field holding the institutional ID (linkblue at UK). */
+    private function getIdentifierField() {
+        $field = trim((string)$this->getProjectSetting('identifier_field'));
+        return $field !== '' ? $field : 'linkblue';
+    }
+
+    /**
+     * Decide whose citations to load.
+     *
+     * The endpoint is reachable without authentication, so we do not simply
+     * trust an ID supplied by the caller: we read it off the survey record
+     * first. The submitted value is only used as a fallback for records where
+     * the identifier is piped into the page but not yet saved.
+     */
+    private function resolveSurveyUserId($payload, $project_id, $record, $event_id) {
+        $field = $this->getIdentifierField();
+
+        if ($record !== null && $record !== '') {
+            $params = [
+                'project_id' => $project_id,
+                'records' => [$record],
+                'fields' => [$field],
+                'return_format' => 'json-array'
+            ];
+            if (!empty($event_id)) {
+                $params['events'] = [$event_id];
+            }
+
+            $rows = \REDCap::getData($params);
+            foreach ((array)$rows as $row) {
+                if (!empty($row[$field])) {
+                    return trim((string)$row[$field]);
+                }
+            }
+        }
+
+        return trim((string)($payload['userid'] ?? ''));
+    }
+
+    /** REDCap logic strings are single quoted, so literal quotes must be escaped. */
+    private static function escapeForLogic($value) {
+        return str_replace(["\\", "'"], ["\\\\", "\\'"], (string)$value);
+    }
+
+    /**
+     * Map an API token to a project on this REDCap instance.
+     *
+     * Cohort projects normally live on the same server, so we can read them
+     * directly instead of making an HTTP call back to our own webroot. That
+     * round trip is both slower and fragile: under Docker, APP_PATH_WEBROOT_FULL
+     * contains the host's published port, which the web container itself cannot
+     * connect to, so every cohort request fails with connection refused.
+     */
+    private function getProjectIdForToken($token) {
+        try {
+            $result = $this->query(
+                "SELECT project_id FROM redcap_user_rights WHERE api_token = ? LIMIT 1",
+                [$token]
+            );
+            $row = $result ? $result->fetch_assoc() : null;
+            return $row && isset($row['project_id']) ? (int)$row['project_id'] : null;
+        } catch (\Throwable $e) {
+            return null; // fall back to the HTTP path
+        }
+    }
+
+    /** Field names present in a given project, cached for the request. */
+    private function getProjectFields($pid) {
+        static $cache = [];
+
+        if (!isset($cache[$pid])) {
+            $dd = \REDCap::getDataDictionary($pid, 'array');
+            $cache[$pid] = is_array($dd) ? array_keys($dd) : [];
+        }
+
+        return $cache[$pid];
+    }
+
+    private function projectHasField($pid, $field) {
+        return in_array($field, $this->getProjectFields($pid), true);
+    }
+
+    /** The record ID field is always the first field in the data dictionary. */
+    private function getRecordIdField($pid) {
+        $fields = $this->getProjectFields($pid);
+        return !empty($fields) ? $fields[0] : 'record_id';
+    }
+
+    /**
+     * Does a cohort's identifier_userid value refer to this user?
+     *
+     * Tolerant on purpose: the stored value may carry stray whitespace, differ in
+     * case, or list several IDs for one scholar. An exact API filter match on the
+     * raw value silently returns nobody in all three cases.
+     */
+    public static function identifierMatches($fieldValue, $userid) {
+        $needle = strtolower(trim((string)$userid));
+        if ($needle === '') {
+            return false;
+        }
+
+        foreach (preg_split('/[\s,;|]+/', (string)$fieldValue) as $candidate) {
+            if (strtolower(trim($candidate)) === $needle) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Record IDs in a cohort project belonging to this user.
+     *
+     * Deliberately does NOT use filterLogic. REDCap parses filter logic against
+     * the *current* project's data dictionary rather than the one named by
+     * project_id, and the validation project has no identifier_userid field, so
+     * the logic silently resolved to nothing and every cohort came back empty.
+     *
+     * Matching here is also more forgiving than an exact API filter: it trims,
+     * ignores case, and handles an identifier field holding several IDs for one
+     * scholar.
+     */
+    private function findRecordsForUser($pid, $userid) {
+        if (!$this->projectHasField($pid, 'identifier_userid')) {
+            throw new \Exception("Project {$pid} has no identifier_userid field.");
+        }
+
+        $recordIdField = $this->getRecordIdField($pid);
+
+        $rows = \REDCap::getData([
+            'project_id' => $pid,
+            'fields' => array_values(array_unique([$recordIdField, 'identifier_userid'])),
+            'return_format' => 'json-array'
+        ]);
+
+        $needle = strtolower(trim((string)$userid));
+        $records = [];
+
+        foreach ((array)$rows as $row) {
+            $value = trim((string)($row['identifier_userid'] ?? ''));
+            if ($value === '') {
+                continue;
+            }
+
+            if (self::identifierMatches($value, $userid)) {
+                $records[] = (string)($row[$recordIdField] ?? '');
+            }
+        }
+
+        $records = array_filter(array_unique($records), function ($r) { return $r !== ''; });
+        return array_values($records);
+    }
+
+    /** Read one cohort project directly, no HTTP involved. */
+    private function fetchFromProject($pid, $userid, array $fields) {
+        $records = $this->findRecordsForUser($pid, $userid);
+        if (empty($records)) {
+            return [];
+        }
+
+        $rows = \REDCap::getData([
+            'project_id' => $pid,
+            'records' => $records,
+            'fields' => $fields,
+            'return_format' => 'json-array'
+        ]);
+
+        return is_array($rows) ? $rows : [];
+    }
+
+    /** One cohort export over HTTP, for tokens belonging to another REDCap server. */
+    private function callCohortApi($token, $userid, array $fields) {
         $data = [
             'token' => $token,
             'content' => 'record',
             'action' => 'export',
             'format' => 'json',
-            'type' => 'flat',
-            'csvDelimiter' => '',
-            'forms' => ['identifiers', 'citation'],
-            'rawOrLabel' => 'raw',
+            'type' => 'eav',
+            'fields' => $fields,
+            'rawOrLabel' => 'label',
             'rawOrLabelHeaders' => 'raw',
             'exportCheckboxLabel' => 'false',
             'exportSurveyFields' => 'false',
             'exportDataAccessGroups' => 'false',
             'returnFormat' => 'json',
-            'filterLogic' => "[identifier_userid] == {$userID}"
+            'filterLogic' => "[identifier_userid]='" . self::escapeForLogic($userid) . "'"
         ];
 
-        $client = new Client([
-            'base_uri' => 'https://redcap.ai.uky.edu',
-            'verify' => false, // Consider enabling SSL verification in production
-            'timeout' => 30,
+        $ch = curl_init($this->getRedcapApiUrl());
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => http_build_query($data),
+            CURLOPT_TIMEOUT => 30,
         ]);
 
-        try {
-            $response = $client->post('/api/', [
-                'form_params' => $data
-            ]);
+        $response = curl_exec($ch);
+        $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlError = curl_error($ch);
+        $ch = null;
 
-            $output = $response->getBody()->getContents();
-            print $output;
+        if ($response === false) {
+            throw new \Exception("cURL error: " . $curlError);
+        }
+        if ($status >= 400) {
+            throw new \Exception("REDCap API returned HTTP {$status}: " . substr((string)$response, 0, 200));
+        }
 
-            return json_decode($output, true); // Return parsed response
-        } catch (RequestException $e) {
+        $decoded = json_decode($response, true);
+        if (!is_array($decoded)) {
+            throw new \Exception("Could not parse the API response.");
+        }
+        if (isset($decoded['error'])) {
+            throw new \Exception((string)$decoded['error']);
+        }
+
+        return $decoded;
+    }
+
+    /**
+     * Rebuild EAV rows into one row per citation.
+     *
+     * Keyed on record + instrument + instance. Keying on the repeat instance
+     * alone collides whenever the filter matches more than one record, and
+     * instance 1 of the second record silently overwrites the first.
+     */
+    public static function flattenEav($rows) {
+        $byKey = [];
+
+        foreach ((array)$rows as $row) {
+            if (!isset($row['field_name'])) {
+                continue;
+            }
+
+            $key = ($row['record'] ?? '') . '||'
+                 . ($row['redcap_repeat_instrument'] ?? '') . '||'
+                 . ($row['redcap_repeat_instance'] ?? '');
+
+            if (!isset($byKey[$key])) {
+                $byKey[$key] = [
+                    'record' => $row['record'] ?? '',
+                    'redcap_repeat_instance' => $row['redcap_repeat_instance'] ?? ''
+                ];
+            }
+
+            $byKey[$key][$row['field_name']] = $row['value'] ?? '';
+        }
+
+        return array_values($byKey);
+    }
+
+    /**
+     * Pull a 4 digit year out of whatever FlightTracker recorded.
+     *
+     * This deliberately does string extraction rather than date parsing. The
+     * browser used to do `new Date(citation_date).getFullYear()`, which parses a
+     * date-only string as UTC midnight but reads the year back in local time, so
+     * east of Greenwich-minus-nothing a "2024-01-01" citation reported 2023.
+     * FlightTracker writes 01-01 whenever only the publication year is known,
+     * which hid whole years of citations behind the year filter.
+     */
+    public static function citationYear(array $citation) {
+        $raw = '';
+        if (!empty($citation['citation_date'])) {
+            $raw = $citation['citation_date'];
+        } elseif (!empty($citation['citation_year'])) {
+            $raw = $citation['citation_year'];
+        }
+
+        if (preg_match('/(\d{4})/', (string)$raw, $matches)) {
+            return $matches[1];
+        }
+        return null;
+    }
+
+    /**
+     * Accept either shape: EAV rows (which need rebuilding) or the flat rows that
+     * REDCap::getData already returns one-per-instance.
+     */
+    public static function normalizeRows($rows) {
+        $rows = (array)$rows;
+
+        foreach ($rows as $row) {
+            if (is_array($row) && array_key_exists('field_name', $row)) {
+                return self::flattenEav($rows);
+            }
+            break; // the first row tells us which shape we have
+        }
+
+        return array_values($rows);
+    }
+
+    /** A fresh accumulator for reconciliation counts. */
+    public static function newStats() {
+        return [
+            'rows_retrieved' => 0,
+            'dropped_no_pmid' => 0,
+            'dropped_no_year' => 0,
+            'duplicates_collapsed' => 0,
+            'cross_year_duplicates' => 0,
+            'missing_citation_text' => 0,
+            'year_bucket_entries' => 0,
+            'pmids' => [],
+            'dropped_pmids' => []
+        ];
+    }
+
+    /** The reportable view of the accumulator, without the internal PMID sets. */
+    public static function summarizeStats(array $stats) {
+        return [
+            // Rows as they came back from the cohorts, before any filtering
+            'rows_retrieved' => $stats['rows_retrieved'],
+            // The number to compare against the source: distinct publications collected
+            'unique_publications' => count($stats['pmids']),
+            // Everything below accounts for the gap between those two figures
+            'dropped_no_pmid' => $stats['dropped_no_pmid'],
+            'dropped_no_year' => $stats['dropped_no_year'],
+            'dropped_no_year_unique' => count($stats['dropped_pmids']),
+            'duplicates_collapsed' => $stats['duplicates_collapsed'],
+            'cross_year_duplicates' => $stats['cross_year_duplicates'],
+            'missing_citation_text' => $stats['missing_citation_text'],
+            'year_bucket_entries' => $stats['year_bucket_entries']
+        ];
+    }
+
+    /**
+     * Fold flattened citation rows into [year => [pmid => citation]].
+     *
+     * $stats accumulates a reconciliation trail across cohorts so the count of
+     * publications actually collected can be compared against the source, and any
+     * shortfall attributed to a specific cause rather than guessed at.
+     */
+    public static function groupByYear(array $flatRows, array $grouped = [], &$stats = null) {
+        if (!is_array($stats)) {
+            $stats = self::newStats();
+        }
+
+        foreach ($flatRows as $row) {
+            $stats['rows_retrieved']++;
+
+            $pmid = trim((string)($row['citation_pmid'] ?? ''));
+            if ($pmid === '') {
+                $stats['dropped_no_pmid']++;
+                continue;
+            }
+
+            $year = self::citationYear($row);
+            if ($year === null) {
+                $stats['dropped_no_year']++;
+                $stats['dropped_pmids'][$pmid] = true;
+                continue;
+            }
+
+            if (!isset($grouped[$year])) {
+                $grouped[$year] = [];
+            }
+            if (isset($grouped[$year][$pmid])) {
+                $stats['duplicates_collapsed']++;
+                continue; // already seen, possibly from another cohort
+            }
+
+            // A missing full citation used to throw in the browser and abort the
+            // entire render, leaving the respondent with an empty form.
+            $full = trim((string)($row['citation_full_citation'] ?? ''));
+            if ($full === '') {
+                $stats['missing_citation_text']++;
+            }
+
+            $grouped[$year][$pmid] = [
+                'pmid' => $pmid,
+                'citation' => $full !== '' ? $full : "PMID {$pmid} (citation text unavailable)"
+            ];
+
+            $stats['year_bucket_entries']++;
+
+            // The same PMID can carry different dates in different cohorts and so
+            // land in two year buckets. It is still one publication.
+            if (isset($stats['pmids'][$pmid])) {
+                $stats['cross_year_duplicates']++;
+            }
+            $stats['pmids'][$pmid] = true;
+        }
+
+        return $grouped;
+    }
+
+    /** Query every configured cohort and return citations grouped by year. */
+    private function fetchCitations($userid) {
+        $tokens = $this->getCohortTokens();
+
+        $baseFields = ['citation_pmid', 'citation_full_citation', 'citation_date'];
+        $withYear = array_merge($baseFields, ['citation_year']);
+
+        $grouped = [];
+        $failed = 0;
+        $diagnostics = [];
+        $stats = self::newStats();
+        $perCohort = [];
+
+        foreach ($tokens as $i => $token) {
+            try {
+                $pid = $this->getProjectIdForToken($token);
+
+                if ($pid !== null) {
+                    // Same server: read it straight out of the database
+                    $fields = $this->projectHasField($pid, 'citation_year') ? $withYear : $baseFields;
+                    $rows = $this->fetchFromProject($pid, $userid, $fields);
+                } else {
+                    // Genuinely remote token, so fall back to the API over HTTP
+                    try {
+                        // citation_year is our fallback when citation_date is blank; if a
+                        // cohort project lacks the field the API rejects the whole request,
+                        // so retry on the base list rather than losing the cohort.
+                        $rows = $this->callCohortApi($token, $userid, $withYear);
+                    } catch (\Throwable $inner) {
+                        $rows = $this->callCohortApi($token, $userid, $baseFields);
+                    }
+                }
+
+                $rowsBefore = $stats['rows_retrieved'];
+                $uniqueBefore = count($stats['pmids']);
+
+                $grouped = self::groupByYear(self::normalizeRows($rows), $grouped, $stats);
+
+                $cohortRows = $stats['rows_retrieved'] - $rowsBefore;
+                $cohortNew = count($stats['pmids']) - $uniqueBefore;
+
+                $perCohort[] = [
+                    'cohort' => $i + 1,
+                    'source' => $pid !== null ? "project {$pid}" : 'remote API',
+                    'rows_retrieved' => $cohortRows,
+                    'new_publications' => $cohortNew
+                ];
+
+                $diagnostics[] = sprintf(
+                    'Cohort %d (%s): %d rows retrieved, %d new publications.',
+                    $i + 1,
+                    $pid !== null ? "project {$pid}" : 'remote API',
+                    $cohortRows,
+                    $cohortNew
+                );
+            } catch (\Throwable $e) {
+                // One unreachable cohort must not wipe out the others.
+                $failed++;
+                $message = $e->getMessage();
+                $perCohort[] = [
+                    'cohort' => $i + 1,
+                    'source' => 'failed',
+                    'rows_retrieved' => null,
+                    'new_publications' => null
+                ];
+                $diagnostics[] = "Cohort " . ($i + 1) . ": FAILED - " . $message;
+                $this->log('Cohort citation lookup failed', [
+                    'cohort' => $i + 1,
+                    'error' => $message
+                ]);
+            }
+        }
+
+        ksort($grouped, SORT_STRING);
+
+        $citations = [];
+        foreach ($grouped as $year => $rows) {
+            $citations[(string)$year] = array_values($rows);
+        }
+
+        $result = [
+            'citations' => $citations,
+            'total_cohorts' => count($tokens),
+            'failed_cohorts' => $failed,
+            'counts' => self::summarizeStats($stats),
+            'per_cohort' => $perCohort
+        ];
+
+        // Off by default: this endpoint is reachable by survey respondents, so the
+        // underlying detail is only exposed when an admin opts in.
+        if ($this->getProjectSetting('debug_diagnostics')) {
+            $result['diagnostics'] = $diagnostics;
+        }
+
+        return $result;
+    }
+
+    /** Full retrieval result for one user, for reconciliation against the source. */
+    public function getCitationSummary($userid) {
+        return $this->fetchCitations($userid);
+    }
+
+    /** Per-cohort report used by the diagnostics page. Authenticated callers only. */
+    public function diagnoseCohorts($userid) {
+        $report = [];
+
+        foreach ($this->getCohortTokens() as $i => $token) {
+            $entry = [
+                'cohort' => $i + 1,
+                'project_id' => null,
+                'project_title' => null,
+                'has_identifier_field' => null,
+                'has_citation_year' => null,
+                'matching_records' => null,
+                'citation_rows' => null,
+                'citations_by_year' => [],
+                'error' => null
+            ];
+
+            try {
+                $pid = $this->getProjectIdForToken($token);
+                $entry['project_id'] = $pid;
+
+                if ($pid === null) {
+                    $entry['error'] = 'This token was not found in redcap_user_rights.api_token on '
+                                    . 'this server, so the module falls back to calling the API over '
+                                    . 'HTTP. Under Docker that fallback cannot work: the webroot URL '
+                                    . 'uses the host port (8080) but Apache listens on 80 inside the '
+                                    . 'container, so the request is refused.';
+                    $report[] = $entry;
+                    continue;
+                }
+
+                // NB: REDCap::getProjectTitle() takes no argument and returns the
+                // *current* project, so it cannot be used to name a cohort project.
+                $titleResult = $this->query(
+                    "SELECT app_title FROM redcap_projects WHERE project_id = ? LIMIT 1",
+                    [$pid]
+                );
+                $titleRow = $titleResult ? $titleResult->fetch_assoc() : null;
+                $entry['project_title'] = $titleRow ? $titleRow['app_title'] : "(pid {$pid})";
+                $entry['has_identifier_field'] = $this->projectHasField($pid, 'identifier_userid');
+                $entry['has_citation_year'] = $this->projectHasField($pid, 'citation_year');
+
+                $records = $this->findRecordsForUser($pid, $userid);
+                $entry['matching_records'] = $records;
+
+                if (!empty($records)) {
+                    $fields = ['citation_pmid', 'citation_full_citation', 'citation_date'];
+                    if ($entry['has_citation_year']) {
+                        $fields[] = 'citation_year';
+                    }
+
+                    $rows = $this->fetchFromProject($pid, $userid, $fields);
+                    $entry['citation_rows'] = count($rows);
+
+                    $grouped = self::groupByYear(self::normalizeRows($rows));
+                    ksort($grouped, SORT_STRING);
+                    foreach ($grouped as $year => $cites) {
+                        $entry['citations_by_year'][(string)$year] = count($cites);
+                    }
+                }
+            } catch (\Throwable $e) {
+                $entry['error'] = $e->getMessage();
+            }
+
+            $report[] = $entry;
+        }
+
+        return $report;
+    }
+
+    /** Survey-side endpoint. Declared under no-auth-ajax-actions in config.json. */
+    function redcap_module_ajax($action, $payload, $project_id, $record, $instrument, $event_id, $repeat_instance, $survey_hash, $response_id, $survey_queue_hash, $page, $page_full, $user_id, $group_id) {
+        if ($action !== 'get-citations') {
+            return ['error' => 'Unknown action.', 'citations' => []];
+        }
+
+        $userid = $this->resolveSurveyUserId($payload, $project_id, $record, $event_id);
+        if ($userid === '') {
             return [
-                'error' => true,
-                'message' => $e->getMessage(),
-                'response' => $e->hasResponse() ? $e->getResponse()->getBody()->getContents() : null
+                'error' => 'Could not determine which user this survey belongs to.',
+                'citations' => []
             ];
         }
+
+        $result = $this->fetchCitations($userid);
+        $result['userid'] = $userid;
+
+        return $result;
     }
 
     // Hook to modify survey display
@@ -222,21 +785,34 @@ class PublicationValidator extends AbstractExternalModule {
 
     function redcap_survey_page($project_id, $record, $instrument, $event_id, $group_id, $survey_hash, $response_id, $repeat_instance) {
         $selected_instrument = $this->getProjectSetting('validation_form');
-        $apis = $this->getProjectSetting('cohort-api-key');
-        $api_url = $this->getRedcapApiUrl();
 
         if ($instrument === $selected_instrument) {
+            /*
+             * Survey pages do not get the External Modules JS framework by default,
+             * so ExternalModules.ajax() is undefined there. This call injects the
+             * framework plus this module's JS object, which is what makes the
+             * no-auth get-citations action reachable from a survey.
+             */
+            $this->initializeJavascriptModuleObject();
+
             // get the script from url since surveys page doesn't have direct access to modules
             $script_url = $this->getUrl('js/load_publications_by_user.js', true, true);
             $css_url = $this->getUrl('css/survey.css', true, true);
             ?>
                 <link rel="stylesheet" href="<?= $css_url ?>">
                 <script>
-                    const api_keys = <?= json_encode($apis) ?>;
-                    const api_url = <?= json_encode($api_url) ?>;
-                    window.api_keys = <?= json_encode($apis) ?>;
-                    window.api_url = <?= json_encode($api_url ?? '') ?>;
-                    window.selected_instrument = <?= json_encode($selected_instrument) ?>;
+                    // No API tokens here any more -- citations are fetched by the
+                    // server through the get-citations ajax action.
+                    window.pubValidator = {
+                        modulePrefix: <?= json_encode($this->getPrefix()) ?>,
+                        identifierField: <?= json_encode($this->getIdentifierField()) ?>,
+                        selectedInstrument: <?= json_encode($selected_instrument) ?>
+                    };
+                    try {
+                        window.pubValidator.module = <?= $this->getJavascriptModuleObjectName() ?>;
+                    } catch (e) {
+                        console.error('Publication Validator: module JS object unavailable.', e);
+                    }
                 </script>
                 <script src="<?= $script_url ?>"></script>
             <?php
@@ -278,4 +854,4 @@ class PublicationValidator extends AbstractExternalModule {
             }
         }
     }
-}
+}
