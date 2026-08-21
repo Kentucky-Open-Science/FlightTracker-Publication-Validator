@@ -87,9 +87,16 @@ class PublicationValidator extends AbstractExternalModule {
      *  page source and export those projects themselves.
      * ------------------------------------------------------------------ */
 
-    /** Configured cohort API tokens, with blank repeat instances discarded. */
-    private function getCohortTokens() {
+    /**
+     * Configured cohorts, as [['token' => ..., 'name' => ...], ...].
+     *
+     * Blank repeat instances and repeated tokens are discarded. The configured
+     * cohort name travels with the token so diagnostics can say which project
+     * "cohort 4" actually is.
+     */
+    private function getCohorts() {
         $tokens = $this->getProjectSetting('cohort-api-key');
+        $names = $this->getProjectSetting('cohort-api-project-name');
 
         if (empty($tokens)) {
             return [];
@@ -97,18 +104,31 @@ class PublicationValidator extends AbstractExternalModule {
         if (!is_array($tokens)) {
             $tokens = [$tokens];
         }
+        if (!is_array($names)) {
+            $names = ($names === null || $names === '') ? [] : [$names];
+        }
 
         $clean = [];
-        foreach ($tokens as $token) {
+        $seen = [];
+        foreach ($tokens as $i => $token) {
             $token = trim((string)$token);
             // A repeat instance saved with an empty key would otherwise produce a
             // guaranteed API failure on every survey load.
-            if ($token !== '') {
-                $clean[] = $token;
+            if ($token === '' || isset($seen[$token])) {
+                continue;
             }
+            $seen[$token] = true;
+
+            $name = isset($names[$i]) ? trim((string)$names[$i]) : '';
+            $clean[] = ['token' => $token, 'name' => $name !== '' ? $name : null];
         }
 
-        return array_values(array_unique($clean));
+        return array_values($clean);
+    }
+
+    /** Configured cohort API tokens, with blank repeat instances discarded. */
+    private function getCohortTokens() {
+        return array_column($this->getCohorts(), 'token');
     }
 
     /** The local field holding the institutional ID (linkblue at UK). */
@@ -264,9 +284,8 @@ class PublicationValidator extends AbstractExternalModule {
         return array_values($records);
     }
 
-    /** Read one cohort project directly, no HTTP involved. */
-    private function fetchFromProject($pid, $userid, array $fields) {
-        $records = $this->findRecordsForUser($pid, $userid);
+    /** Citation rows for an already-resolved set of record IDs. */
+    private function fetchRowsForRecords($pid, array $records, array $fields) {
         if (empty($records)) {
             return [];
         }
@@ -279,6 +298,11 @@ class PublicationValidator extends AbstractExternalModule {
         ]);
 
         return is_array($rows) ? $rows : [];
+    }
+
+    /** Read one cohort project directly, no HTTP involved. */
+    private function fetchFromProject($pid, $userid, array $fields) {
+        return $this->fetchRowsForRecords($pid, $this->findRecordsForUser($pid, $userid), $fields);
     }
 
     /** One cohort export over HTTP, for tokens belonging to another REDCap server. */
@@ -418,9 +442,35 @@ class PublicationValidator extends AbstractExternalModule {
         ];
     }
 
-    /** The reportable view of the accumulator, without the internal PMID sets. */
+    /**
+     * The reportable view of the accumulator, without the internal PMID sets.
+     *
+     * Note what this can and cannot tell you. Every figure here is derived from
+     * rows that were already retrieved, and the increments in groupByYear() make
+     * the following an identity rather than a finding:
+     *
+     *   rows_retrieved
+     *     - dropped_no_pmid - dropped_no_year
+     *     - duplicates_collapsed - cross_year_duplicates
+     *     = unique_publications
+     *
+     * All four deductions belong in that sum; earlier versions of the diagnostics
+     * page named only the first two, which made the collapsed duplicates look
+     * like an unexplained shortfall. Because the sum always balances, it is also
+     * blind to publications that were never fetched in the first place -- see
+     * 'cohort_coverage' in fetchCitations() for that.
+     */
     public static function summarizeStats(array $stats) {
+        $accountedFor = $stats['dropped_no_pmid']
+                      + $stats['dropped_no_year']
+                      + $stats['duplicates_collapsed']
+                      + $stats['cross_year_duplicates'];
+
         return [
+            // Deductions between rows retrieved and unique publications, and the
+            // residual, which is zero unless the accounting itself has drifted.
+            'accounted_for' => $accountedFor,
+            'unaccounted' => $stats['rows_retrieved'] - $accountedFor - count($stats['pmids']),
             // Rows as they came back from the cohorts, before any filtering
             'rows_retrieved' => $stats['rows_retrieved'],
             // The number to compare against the source: distinct publications collected
@@ -499,25 +549,34 @@ class PublicationValidator extends AbstractExternalModule {
 
     /** Query every configured cohort and return citations grouped by year. */
     private function fetchCitations($userid) {
-        $tokens = $this->getCohortTokens();
+        $cohorts = $this->getCohorts();
 
         $baseFields = ['citation_pmid', 'citation_full_citation', 'citation_date'];
         $withYear = array_merge($baseFields, ['citation_year']);
 
         $grouped = [];
         $failed = 0;
+        $noMatch = 0;
+        $noRows = 0;
         $diagnostics = [];
         $stats = self::newStats();
         $perCohort = [];
 
-        foreach ($tokens as $i => $token) {
+        foreach ($cohorts as $i => $cohort) {
+            $token = $cohort['token'];
+            $matched = null; // record count, or null when the cohort was read over HTTP
+
             try {
                 $pid = $this->getProjectIdForToken($token);
 
                 if ($pid !== null) {
                     // Same server: read it straight out of the database
                     $fields = $this->projectHasField($pid, 'citation_year') ? $withYear : $baseFields;
-                    $rows = $this->fetchFromProject($pid, $userid, $fields);
+                    // Resolved here rather than inside fetchFromProject so that a
+                    // cohort matching nobody can be reported. That case produces no
+                    // rows at all, so no row-level counter below ever sees it.
+                    $matched = $this->findRecordsForUser($pid, $userid);
+                    $rows = $this->fetchRowsForRecords($pid, $matched, $fields);
                 } else {
                     // Genuinely remote token, so fall back to the API over HTTP
                     try {
@@ -538,17 +597,43 @@ class PublicationValidator extends AbstractExternalModule {
                 $cohortRows = $stats['rows_retrieved'] - $rowsBefore;
                 $cohortNew = count($stats['pmids']) - $uniqueBefore;
 
+                /*
+                 * A cohort can come back empty in two very different ways, and
+                 * neither leaves a trace in the row-level counters:
+                 *
+                 *   no_matching_records - the scholar's ID was not found in this
+                 *       cohort's identifier_userid at all, so their publications
+                 *       here were never requested;
+                 *   no_citation_rows - the scholar is in the project but has no
+                 *       citation instances on their record.
+                 *
+                 * The first is the one that quietly loses publications.
+                 */
+                if ($matched !== null && count($matched) === 0) {
+                    $status = 'no_matching_records';
+                    $noMatch++;
+                } elseif ($cohortRows === 0) {
+                    $status = 'no_citation_rows';
+                    $noRows++;
+                } else {
+                    $status = 'ok';
+                }
+
                 $perCohort[] = [
                     'cohort' => $i + 1,
+                    'name' => $cohort['name'],
                     'source' => $pid !== null ? "project {$pid}" : 'remote API',
+                    'status' => $status,
+                    'matching_records' => $matched === null ? null : count($matched),
                     'rows_retrieved' => $cohortRows,
                     'new_publications' => $cohortNew
                 ];
 
                 $diagnostics[] = sprintf(
-                    'Cohort %d (%s): %d rows retrieved, %d new publications.',
+                    'Cohort %d (%s): %s, %d rows retrieved, %d new publications.',
                     $i + 1,
                     $pid !== null ? "project {$pid}" : 'remote API',
+                    $matched === null ? 'record match not determined' : count($matched) . ' matching record(s)',
                     $cohortRows,
                     $cohortNew
                 );
@@ -558,7 +643,10 @@ class PublicationValidator extends AbstractExternalModule {
                 $message = $e->getMessage();
                 $perCohort[] = [
                     'cohort' => $i + 1,
+                    'name' => $cohort['name'],
                     'source' => 'failed',
+                    'status' => 'failed',
+                    'matching_records' => null,
                     'rows_retrieved' => null,
                     'new_publications' => null
                 ];
@@ -579,8 +667,21 @@ class PublicationValidator extends AbstractExternalModule {
 
         $result = [
             'citations' => $citations,
-            'total_cohorts' => count($tokens),
+            'total_cohorts' => count($cohorts),
             'failed_cohorts' => $failed,
+            /*
+             * Cohort-level coverage. The 'counts' block below can only ever
+             * describe rows that were actually retrieved, so it balances by
+             * construction and cannot reveal a cohort that returned nothing.
+             * This block is where that shows up.
+             */
+            'cohort_coverage' => [
+                'total' => count($cohorts),
+                'contributing' => count($cohorts) - $failed - $noMatch - $noRows,
+                'no_matching_records' => $noMatch,
+                'no_citation_rows' => $noRows,
+                'failed' => $failed
+            ],
             'counts' => self::summarizeStats($stats),
             'per_cohort' => $perCohort
         ];
@@ -603,9 +704,11 @@ class PublicationValidator extends AbstractExternalModule {
     public function diagnoseCohorts($userid) {
         $report = [];
 
-        foreach ($this->getCohortTokens() as $i => $token) {
+        foreach ($this->getCohorts() as $i => $cohort) {
+            $token = $cohort['token'];
             $entry = [
                 'cohort' => $i + 1,
+                'name' => $cohort['name'],
                 'project_id' => null,
                 'project_title' => null,
                 'has_identifier_field' => null,

@@ -179,6 +179,21 @@ document.addEventListener('DOMContentLoaded', async function () {
             const grouped_by_year = (data && data.citations) || {};
             const failedCohorts = (data && data.failed_cohorts) || 0;
             const totalCohorts = (data && data.total_cohorts) || 0;
+            const coverage = (data && data.cohort_coverage) || null;
+
+            /*
+             * A cohort where this user's ID was not found returns no rows at all,
+             * so none of the reconciliation counts below can register it. Logged
+             * separately for QA; the respondent is not shown this, since there is
+             * nothing they can act on and a reachable cohort is not an error.
+             */
+            if (coverage && coverage.no_matching_records > 0) {
+                console.warn(
+                    `Publication Validator: ${coverage.no_matching_records} of ${coverage.total} ` +
+                    `cohorts did not match this user's ID. Publications held only in those cohorts ` +
+                    `are missing from the total and are not reflected in any count below.`
+                );
+            }
 
             if (failedCohorts > 0) {
                 showNotice(
@@ -339,8 +354,12 @@ document.addEventListener('DOMContentLoaded', async function () {
                 duplicates_collapsed: counts.duplicates_collapsed || 0,
                 cross_year_duplicates: counts.cross_year_duplicates || 0,
                 missing_citation_text: counts.missing_citation_text || 0,
+                // Zero unless the row accounting itself has drifted. It cannot
+                // detect rows that were never fetched -- coverage does that.
+                unaccounted: counts.unaccounted || 0,
                 cohorts_total: totalCohorts,
                 cohorts_failed: failedCohorts,
+                cohort_coverage: coverage,
                 per_cohort: (data && data.per_cohort) || []
             };
 
