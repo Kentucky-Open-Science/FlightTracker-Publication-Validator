@@ -228,7 +228,9 @@ $summary = $userid !== '' ? $module->getCitationSummary($userid) : null;
             </table>
             <p style="color:#555;max-width:22em;margin-top:4px;"><small>
                 A publication in only one cohort is one that disappears entirely if that cohort
-                stops matching this scholar.
+                stops matching this scholar. These two tables are identical when no cohort holds
+                the same PMID twice, which is the healthy case &mdash; a publication carrying more
+                rows than cohorts is one being duplicated inside a single project.
             </small></p>
         </div>
     </div>
@@ -332,6 +334,7 @@ $summary = $userid !== '' ? $module->getCitationSummary($userid) : null;
                     <th style="text-align:left;padding:6px;">citation_year</th>
                     <th style="text-align:left;padding:6px;">Matching records</th>
                     <th style="text-align:left;padding:6px;">Citation rows</th>
+                    <th style="text-align:left;padding:6px;">Instances on record</th>
                     <th style="text-align:left;padding:6px;">By year</th>
                 </tr>
             </thead>
@@ -375,6 +378,23 @@ $summary = $userid !== '' ? $module->getCitationSummary($userid) : null;
                     </td>
                     <td style="padding:6px;vertical-align:top;"><?= $row['citation_rows'] === null ? '&mdash;' : (int)$row['citation_rows'] ?></td>
                     <td style="padding:6px;vertical-align:top;">
+                        <?php if (!empty($row['form_instances'])): ?>
+                            <?php foreach ($row['form_instances'] as $form => $n): ?>
+                                <?php
+                                    // A publication-bearing form the module does not read at all.
+                                    $unread = stripos($form, 'citation') === false;
+                                    // More citation instances on the record than rows we got back.
+                                    $short = !$unread && $row['citation_rows'] !== null && $n > (int)$row['citation_rows'];
+                                ?>
+                                <span style="<?= ($unread || $short) ? 'color:#a94442;font-weight:bold;' : '' ?>">
+                                    <?= htmlspecialchars((string)$form) ?>: <?= (int)$n ?>
+                                </span><br>
+                            <?php endforeach; ?>
+                        <?php else: ?>
+                            &mdash;
+                        <?php endif; ?>
+                    </td>
+                    <td style="padding:6px;vertical-align:top;">
                         <?php if (!empty($row['citations_by_year'])): ?>
                             <?php foreach ($row['citations_by_year'] as $year => $count): ?>
                                 <?= htmlspecialchars((string)$year) ?>: <?= (int)$count ?><br>
@@ -384,9 +404,18 @@ $summary = $userid !== '' ? $module->getCitationSummary($userid) : null;
                         <?php endif; ?>
                     </td>
                 </tr>
+                <?php if (!empty($row['near_misses'])): ?>
+                    <tr style="background:#fffbe6;">
+                        <td colspan="8" style="padding:6px;color:#7a6000;">
+                            <strong>Records containing this ID that did not match:</strong>
+                            <?php $nm = []; foreach ($row['near_misses'] as $miss) { $nm[] = $miss['value'] . ' (record ' . $miss['record'] . ')'; } ?>
+                            <?= htmlspecialchars(implode('; ', $nm)) ?>
+                        </td>
+                    </tr>
+                <?php endif; ?>
                 <?php if (!empty($row['error'])): ?>
                     <tr style="background:#fdf3f2;">
-                        <td colspan="7" style="padding:6px;color:#a94442;">
+                        <td colspan="8" style="padding:6px;color:#a94442;">
                             <strong>Error:</strong> <?= htmlspecialchars($row['error']) ?>
                         </td>
                     </tr>
@@ -402,6 +431,17 @@ $summary = $userid !== '' ? $module->getCitationSummary($userid) : null;
             Matching records but zero citation rows means the scholar exists there but has no
             citation instances. Citation rows but nothing under "by year" means the citations have
             neither a usable <code>citation_date</code> nor <code>citation_year</code>.
+        </p>
+        <p style="margin-top:8px;max-width:60em;color:#555;">
+            <strong>"Instances on record"</strong> counts every instance of each publication-bearing
+            repeating form on the matched record, taken from the form's <code>_complete</code> field
+            rather than from any content field. Red means the module never reads it: either a form
+            other than <code>citation</code> (FlightTracker keeps preprints, ERIC records and patents
+            separately, and none of them reach the survey), or more citation instances on the record
+            than citation rows came back, which would mean rows are being lost in transit. If the
+            citation count here matches the rows retrieved and there is no red, the cohort has given
+            up everything it holds, and a higher figure at the source is coming from somewhere other
+            than this project.
         </p>
         <p style="margin-top:8px;max-width:60em;color:#555;">
             The "by year" counts here are computed per cohort in isolation, so the same publication

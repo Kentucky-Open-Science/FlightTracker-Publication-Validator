@@ -296,6 +296,66 @@ class PublicationValidator extends AbstractExternalModule {
         return array_values($records);
     }
 
+    /**
+     * Instances of every publication-bearing repeating form on a scholar's record.
+     *
+     * The module reads citation_* and nothing else. If a cohort holds publications
+     * on another instrument -- FlightTracker keeps preprints, ERIC records and
+     * patents apart from citations -- they are invisible to every other figure on
+     * the diagnostics page, because no row for them is ever requested. Counting
+     * instances via each form's _complete field rather than a content field, so a
+     * sparsely filled instance still registers.
+     */
+    private function inventoryPublicationForms($pid, array $records) {
+        if (empty($records)) {
+            return [];
+        }
+
+        $dd = \REDCap::getDataDictionary($pid, 'array');
+        if (!is_array($dd)) {
+            return [];
+        }
+
+        $forms = [];
+        foreach ($dd as $field => $meta) {
+            $form = (string)($meta['form_name'] ?? '');
+            if ($form !== '' && preg_match('/citation|eric|preprint|publication|patent|abstract|grant/i', $form)) {
+                $forms[$form] = true;
+            }
+        }
+        if (empty($forms)) {
+            return [];
+        }
+
+        $fields = [];
+        foreach (array_keys($forms) as $form) {
+            $fields[] = $form . '_complete';
+        }
+
+        try {
+            $rows = \REDCap::getData([
+                'project_id' => $pid,
+                'records' => $records,
+                'fields' => $fields,
+                'return_format' => 'json-array'
+            ]);
+        } catch (\Throwable $e) {
+            return [];
+        }
+
+        $counts = [];
+        foreach ((array)$rows as $row) {
+            $instrument = trim((string)($row['redcap_repeat_instrument'] ?? ''));
+            if ($instrument === '') {
+                continue;
+            }
+            $counts[$instrument] = ($counts[$instrument] ?? 0) + 1;
+        }
+
+        ksort($counts);
+        return $counts;
+    }
+
     /** Citation rows for an already-resolved set of record IDs. */
     private function fetchRowsForRecords($pid, array $records, array $fields) {
         if (empty($records)) {
@@ -857,7 +917,9 @@ class PublicationValidator extends AbstractExternalModule {
                 'has_identifier_field' => null,
                 'has_citation_year' => null,
                 'matching_records' => null,
+                'near_misses' => [],
                 'citation_rows' => null,
+                'form_instances' => [],
                 'citations_by_year' => [],
                 'error' => null
             ];
@@ -887,8 +949,10 @@ class PublicationValidator extends AbstractExternalModule {
                 $entry['has_identifier_field'] = $this->projectHasField($pid, 'identifier_userid');
                 $entry['has_citation_year'] = $this->projectHasField($pid, 'citation_year');
 
-                $records = $this->findRecordsForUser($pid, $userid);
+                $nearMisses = [];
+                $records = $this->findRecordsForUser($pid, $userid, $nearMisses);
                 $entry['matching_records'] = $records;
+                $entry['near_misses'] = $nearMisses;
 
                 if (!empty($records)) {
                     $fields = ['citation_pmid', 'citation_full_citation', 'citation_date'];
@@ -898,6 +962,7 @@ class PublicationValidator extends AbstractExternalModule {
 
                     $rows = $this->fetchFromProject($pid, $userid, $fields);
                     $entry['citation_rows'] = count($rows);
+                    $entry['form_instances'] = $this->inventoryPublicationForms($pid, $records);
 
                     $grouped = self::groupByYear(self::normalizeRows($rows));
                     ksort($grouped, SORT_STRING);
