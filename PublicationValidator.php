@@ -253,7 +253,7 @@ class PublicationValidator extends AbstractExternalModule {
      * ignores case, and handles an identifier field holding several IDs for one
      * scholar.
      */
-    private function findRecordsForUser($pid, $userid) {
+    private function findRecordsForUser($pid, $userid, &$nearMisses = null) {
         if (!$this->projectHasField($pid, 'identifier_userid')) {
             throw new \Exception("Project {$pid} has no identifier_userid field.");
         }
@@ -268,6 +268,7 @@ class PublicationValidator extends AbstractExternalModule {
 
         $needle = strtolower(trim((string)$userid));
         $records = [];
+        $nearMisses = [];
 
         foreach ((array)$rows as $row) {
             $value = trim((string)($row['identifier_userid'] ?? ''));
@@ -277,6 +278,17 @@ class PublicationValidator extends AbstractExternalModule {
 
             if (self::identifierMatches($value, $userid)) {
                 $records[] = (string)($row[$recordIdField] ?? '');
+            } elseif ($needle !== '' && stripos($value, $needle) !== false) {
+                /*
+                 * Contains the ID but did not match as a whole token -- an email
+                 * address, a suffix, a typo. Reported only; matching behaviour is
+                 * unchanged, so this cannot move any count on its own. A record
+                 * listed here is one whose citations were never requested.
+                 */
+                $nearMisses[] = [
+                    'record' => (string)($row[$recordIdField] ?? ''),
+                    'value' => $value
+                ];
             }
         }
 
@@ -438,7 +450,12 @@ class PublicationValidator extends AbstractExternalModule {
             'missing_citation_text' => 0,
             'year_bucket_entries' => 0,
             'pmids' => [],
-            'dropped_pmids' => []
+            'dropped_pmids' => [],
+            // pmid => how many rows carried it, and which years it landed under.
+            // The dedup is the prime suspect whenever the source total is higher
+            // than ours, so it has to be inspectable rather than just counted.
+            'pmid_rows' => [],
+            'pmid_years' => []
         ];
     }
 
@@ -482,8 +499,69 @@ class PublicationValidator extends AbstractExternalModule {
             'duplicates_collapsed' => $stats['duplicates_collapsed'],
             'cross_year_duplicates' => $stats['cross_year_duplicates'],
             'missing_citation_text' => $stats['missing_citation_text'],
-            'year_bucket_entries' => $stats['year_bucket_entries']
+            'year_bucket_entries' => $stats['year_bucket_entries'],
+
+            /*
+             * The evidence for the dedup, so "we collapsed 215 rows" can be
+             * checked rather than taken on trust. pmid_list is the thing to diff
+             * against the source: whatever the source holds that is not in this
+             * list was never retrieved, and whatever appears here that the source
+             * does not recognise points at the dedup key instead.
+             */
+            'pmid_list' => self::sortedPmids($stats),
+            'rows_per_pmid' => self::multiplicityHistogram($stats['pmid_rows']),
+            'multi_year_pmids' => self::multiYearPmids($stats),
+            'suspicious_pmids' => self::suspiciousPmids($stats)
         ];
+    }
+
+    /** Distinct PMIDs collected, in a stable order for diffing against a source. */
+    public static function sortedPmids(array $stats) {
+        $pmids = array_map('strval', array_keys($stats['pmids']));
+        sort($pmids, SORT_NATURAL);
+        return $pmids;
+    }
+
+    /** [rows carried by a publication => how many publications had that many]. */
+    public static function multiplicityHistogram(array $pmidRows) {
+        $hist = [];
+        foreach ($pmidRows as $count) {
+            $hist[$count] = ($hist[$count] ?? 0) + 1;
+        }
+        ksort($hist, SORT_NUMERIC);
+        return $hist;
+    }
+
+    /** Publications whose rows disagreed about the year, as pmid => [years]. */
+    public static function multiYearPmids(array $stats) {
+        $out = [];
+        foreach ($stats['pmid_years'] as $pmid => $years) {
+            if (count($years) > 1) {
+                $list = array_map('strval', array_keys($years));
+                sort($list, SORT_NATURAL);
+                $out[(string)$pmid] = $list;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * PMIDs that do not look like PMIDs.
+     *
+     * A placeholder written into citation_pmid -- "0", "NA", an empty-ish value
+     * that survived the trim -- is not caught by the dropped_no_pmid check, and
+     * every row carrying it collapses into a single bogus publication. That
+     * silently loses real publications and looks exactly like a shortfall.
+     */
+    public static function suspiciousPmids(array $stats) {
+        $bad = [];
+        foreach (array_keys($stats['pmids']) as $pmid) {
+            $pmid = (string)$pmid;
+            if (!preg_match('/^\d{4,9}$/', $pmid)) {
+                $bad[$pmid] = $stats['pmid_rows'][$pmid] ?? 0;
+            }
+        }
+        return $bad;
     }
 
     /**
@@ -513,6 +591,11 @@ class PublicationValidator extends AbstractExternalModule {
                 $stats['dropped_pmids'][$pmid] = true;
                 continue;
             }
+
+            // Recorded before the dedup decision, so the trail covers the rows
+            // that are about to be collapsed as well as the one that is kept.
+            $stats['pmid_rows'][$pmid] = ($stats['pmid_rows'][$pmid] ?? 0) + 1;
+            $stats['pmid_years'][$pmid][(string)$year] = true;
 
             if (!isset($grouped[$year])) {
                 $grouped[$year] = [];
@@ -561,10 +644,13 @@ class PublicationValidator extends AbstractExternalModule {
         $diagnostics = [];
         $stats = self::newStats();
         $perCohort = [];
+        $cohortPmidSets = [];
+        $nearMissTotal = 0;
 
         foreach ($cohorts as $i => $cohort) {
             $token = $cohort['token'];
             $matched = null; // record count, or null when the cohort was read over HTTP
+            $nearMisses = [];
 
             try {
                 $pid = $this->getProjectIdForToken($token);
@@ -575,7 +661,7 @@ class PublicationValidator extends AbstractExternalModule {
                     // Resolved here rather than inside fetchFromProject so that a
                     // cohort matching nobody can be reported. That case produces no
                     // rows at all, so no row-level counter below ever sees it.
-                    $matched = $this->findRecordsForUser($pid, $userid);
+                    $matched = $this->findRecordsForUser($pid, $userid, $nearMisses);
                     $rows = $this->fetchRowsForRecords($pid, $matched, $fields);
                 } else {
                     // Genuinely remote token, so fall back to the API over HTTP
@@ -592,7 +678,19 @@ class PublicationValidator extends AbstractExternalModule {
                 $rowsBefore = $stats['rows_retrieved'];
                 $uniqueBefore = count($stats['pmids']);
 
-                $grouped = self::groupByYear(self::normalizeRows($rows), $grouped, $stats);
+                $normalized = self::normalizeRows($rows);
+
+                /*
+                 * A second, independent pass over the same rows. The running
+                 * dedup makes "new publications" depend on cohort order, which
+                 * hides how much any one cohort actually holds; this gives each
+                 * cohort a figure that can be compared to the source directly.
+                 */
+                $cohortStats = self::newStats();
+                self::groupByYear($normalized, [], $cohortStats);
+                $cohortPmidSets[$i] = array_map('strval', array_keys($cohortStats['pmids']));
+
+                $grouped = self::groupByYear($normalized, $grouped, $stats);
 
                 $cohortRows = $stats['rows_retrieved'] - $rowsBefore;
                 $cohortNew = count($stats['pmids']) - $uniqueBefore;
@@ -619,13 +717,18 @@ class PublicationValidator extends AbstractExternalModule {
                     $status = 'ok';
                 }
 
+                $nearMissTotal += count($nearMisses);
+
                 $perCohort[] = [
                     'cohort' => $i + 1,
                     'name' => $cohort['name'],
                     'source' => $pid !== null ? "project {$pid}" : 'remote API',
                     'status' => $status,
                     'matching_records' => $matched === null ? null : count($matched),
+                    'near_misses' => $nearMisses,
                     'rows_retrieved' => $cohortRows,
+                    'unique_publications' => isset($cohortPmidSets[$i]) ? count($cohortPmidSets[$i]) : null,
+                    'exclusive_publications' => null, // filled in once every cohort is known
                     'new_publications' => $cohortNew
                 ];
 
@@ -647,7 +750,10 @@ class PublicationValidator extends AbstractExternalModule {
                     'source' => 'failed',
                     'status' => 'failed',
                     'matching_records' => null,
+                    'near_misses' => [],
                     'rows_retrieved' => null,
+                    'unique_publications' => null,
+                    'exclusive_publications' => null,
                     'new_publications' => null
                 ];
                 $diagnostics[] = "Cohort " . ($i + 1) . ": FAILED - " . $message;
@@ -657,6 +763,38 @@ class PublicationValidator extends AbstractExternalModule {
                 ]);
             }
         }
+
+        /*
+         * How many cohorts each publication turned up in, and therefore which
+         * cohorts are actually pulling their weight. A publication in exactly
+         * one cohort is one that would vanish if that cohort stopped matching.
+         */
+        $pmidCohortCount = [];
+        foreach ($cohortPmidSets as $set) {
+            foreach ($set as $pmid) {
+                $pmidCohortCount[$pmid] = ($pmidCohortCount[$pmid] ?? 0) + 1;
+            }
+        }
+        foreach ($perCohort as &$pc) {
+            $idx = $pc['cohort'] - 1;
+            if (!isset($cohortPmidSets[$idx])) {
+                continue;
+            }
+            $exclusive = 0;
+            foreach ($cohortPmidSets[$idx] as $pmid) {
+                if ($pmidCohortCount[$pmid] === 1) {
+                    $exclusive++;
+                }
+            }
+            $pc['exclusive_publications'] = $exclusive;
+        }
+        unset($pc);
+
+        $cohortSpread = [];
+        foreach ($pmidCohortCount as $n) {
+            $cohortSpread[$n] = ($cohortSpread[$n] ?? 0) + 1;
+        }
+        ksort($cohortSpread, SORT_NUMERIC);
 
         ksort($grouped, SORT_STRING);
 
@@ -680,8 +818,13 @@ class PublicationValidator extends AbstractExternalModule {
                 'contributing' => count($cohorts) - $failed - $noMatch - $noRows,
                 'no_matching_records' => $noMatch,
                 'no_citation_rows' => $noRows,
-                'failed' => $failed
+                'failed' => $failed,
+                // Records that contain this ID somewhere in identifier_userid but
+                // did not match as a token, so their citations were never asked for.
+                'near_misses' => $nearMissTotal
             ],
+            // [cohorts a publication appeared in => how many publications]
+            'cohort_spread' => $cohortSpread,
             'counts' => self::summarizeStats($stats),
             'per_cohort' => $perCohort
         ];

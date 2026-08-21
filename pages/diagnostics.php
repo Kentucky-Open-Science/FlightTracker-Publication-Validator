@@ -84,6 +84,16 @@ $summary = $userid !== '' ? $module->getCitationSummary($userid) : null;
                 then confirm the scholar's ID really is stored in that project's
                 <code>identifier_userid</code>.
             </div>
+        <?php elseif (!empty($coverage['near_misses'])): ?>
+            <div style="padding:10px;border:2px solid #d9534f;background:#fdf3f2;color:#a94442;margin-bottom:8px;max-width:60em;">
+                <strong>Every cohort matched, but <?= (int)$coverage['near_misses'] ?>
+                record<?= $coverage['near_misses'] === 1 ? '' : 's' ?> went unmatched while
+                containing this ID.</strong>
+                A scholar can hold more than one record in a cohort, and only the records that
+                matched were fetched. Publications on the others are missing from the total with
+                nothing in the row accounting to show for it. The offending values are listed under
+                the per-cohort table below.
+            </div>
         <?php elseif ($blankCohorts > 0): ?>
             <div style="padding:10px;border:1px solid #ccc;background:#f7f7f7;color:#555;margin-bottom:8px;max-width:60em;">
                 Every cohort was reachable and matched this scholar. <?= (int)$blankCohorts ?>
@@ -157,6 +167,89 @@ $summary = $userid !== '' ? $module->getCitationSummary($userid) : null;
         publications from that service year onward.
     </p>
 
+    <?php
+        $pmidList = $c['pmid_list'] ?? [];
+        $rowsPerPmid = $c['rows_per_pmid'] ?? [];
+        $multiYear = $c['multi_year_pmids'] ?? [];
+        $suspicious = $c['suspicious_pmids'] ?? [];
+        $spread = $summary['cohort_spread'] ?? [];
+    ?>
+
+    <?php if (!empty($suspicious)): ?>
+        <div style="padding:10px;border:2px solid #d9534f;background:#fdf3f2;color:#a94442;margin:12px 0;max-width:60em;">
+            <strong>Placeholder values in <code>citation_pmid</code>.</strong>
+            <?= count($suspicious) ?> of the collected "publications" do not look like a PMID:
+            <code><?= htmlspecialchars(implode(', ', array_map(function ($k, $v) { return $k . ' (' . $v . ' rows)'; }, array_keys($suspicious), $suspicious))) ?></code>.
+            Anything that is not blank passes the no-PMID check, so every row sharing a placeholder
+            collapses into one entry &mdash; real publications disappear and the count comes up short
+            with nothing to show for it. Each of these is worth opening in the source.
+        </div>
+    <?php endif; ?>
+
+    <h3 style="margin-top:22px;">Is the dedup right?</h3>
+    <p style="max-width:60em;color:#555;margin-top:4px;">
+        <?= (int)$c['duplicates_collapsed'] + (int)$c['cross_year_duplicates'] ?> of
+        <?= (int)$c['rows_retrieved'] ?> rows were collapsed as repeats, which is most of them, so
+        the source total and this one can only be reconciled by looking at the publications
+        themselves. Diff the list below against the source: what the source has and this list does
+        not was never retrieved, and any PMID here the source does not recognise means the dedup key
+        is wrong.
+    </p>
+
+    <div style="display:flex;gap:24px;flex-wrap:wrap;margin:12px 0;">
+        <div>
+            <div style="font-weight:bold;margin-bottom:4px;">Rows per publication</div>
+            <table class="dataTable cell-border no-footer" style="border-collapse:collapse;">
+                <thead><tr>
+                    <th style="text-align:right;padding:4px 10px;">rows</th>
+                    <th style="text-align:right;padding:4px 10px;">publications</th>
+                </tr></thead>
+                <tbody>
+                <?php foreach ($rowsPerPmid as $rows => $n): ?>
+                    <tr><td style="padding:4px 10px;text-align:right;"><?= (int)$rows ?></td>
+                        <td style="padding:4px 10px;text-align:right;"><?= (int)$n ?></td></tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+        </div>
+        <div>
+            <div style="font-weight:bold;margin-bottom:4px;">Cohorts per publication</div>
+            <table class="dataTable cell-border no-footer" style="border-collapse:collapse;">
+                <thead><tr>
+                    <th style="text-align:right;padding:4px 10px;">cohorts</th>
+                    <th style="text-align:right;padding:4px 10px;">publications</th>
+                </tr></thead>
+                <tbody>
+                <?php foreach ($spread as $n => $count): ?>
+                    <tr><td style="padding:4px 10px;text-align:right;"><?= (int)$n ?></td>
+                        <td style="padding:4px 10px;text-align:right;"><?= (int)$count ?></td></tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+            <p style="color:#555;max-width:22em;margin-top:4px;"><small>
+                A publication in only one cohort is one that disappears entirely if that cohort
+                stops matching this scholar.
+            </small></p>
+        </div>
+    </div>
+
+    <?php if (!empty($multiYear)): ?>
+        <p style="max-width:60em;color:#555;">
+            <strong><?= count($multiYear) ?> publication<?= count($multiYear) === 1 ? '' : 's' ?>
+            recorded under more than one year:</strong>
+            <?php $bits = []; foreach ($multiYear as $pmid => $years) { $bits[] = $pmid . ' (' . implode(', ', $years) . ')'; } ?>
+            <code><?= htmlspecialchars(implode('; ', $bits)) ?></code>.
+            These are counted once, but they appear in each of those year sections on the survey.
+        </p>
+    <?php endif; ?>
+
+    <p style="margin:12px 0 4px;">
+        <strong><?= count($pmidList) ?> PMIDs collected</strong> &mdash; paste into a diff against
+        the source list:
+    </p>
+    <textarea readonly rows="4" style="width:100%;max-width:60em;font-family:monospace;font-size:0.9em;"
+              onclick="this.select();"><?= htmlspecialchars(implode(', ', $pmidList)) ?></textarea>
+
     <?php if (!empty($summary['per_cohort'])): ?>
         <table class="dataTable cell-border no-footer" style="border-collapse:collapse;margin:12px 0;">
             <thead><tr>
@@ -165,6 +258,8 @@ $summary = $userid !== '' ? $module->getCitationSummary($userid) : null;
                 <th style="text-align:left;padding:6px;">Outcome</th>
                 <th style="text-align:right;padding:6px;">Matching records</th>
                 <th style="text-align:right;padding:6px;">Rows</th>
+                <th style="text-align:right;padding:6px;">Publications here</th>
+                <th style="text-align:right;padding:6px;">Only here</th>
                 <th style="text-align:right;padding:6px;">New publications</th>
             </tr></thead>
             <tbody>
@@ -190,15 +285,29 @@ $summary = $userid !== '' ? $module->getCitationSummary($userid) : null;
                     <td style="padding:6px;color:<?= $fg ?>;"><?= htmlspecialchars($label) ?></td>
                     <td style="padding:6px;text-align:right;"><?= !isset($pc['matching_records']) || $pc['matching_records'] === null ? '&mdash;' : (int)$pc['matching_records'] ?></td>
                     <td style="padding:6px;text-align:right;"><?= $pc['rows_retrieved'] === null ? '&mdash;' : (int)$pc['rows_retrieved'] ?></td>
+                    <td style="padding:6px;text-align:right;"><?= !isset($pc['unique_publications']) ? '&mdash;' : (int)$pc['unique_publications'] ?></td>
+                    <td style="padding:6px;text-align:right;"><?= !isset($pc['exclusive_publications']) ? '&mdash;' : (int)$pc['exclusive_publications'] ?></td>
                     <td style="padding:6px;text-align:right;"><?= $pc['new_publications'] === null ? '&mdash;' : (int)$pc['new_publications'] ?></td>
                 </tr>
+                <?php if (!empty($pc['near_misses'])): ?>
+                    <tr style="background:#fffbe6;">
+                        <td colspan="7" style="padding:6px;color:#7a6000;">
+                            <strong>Not matched, but contains this ID:</strong>
+                            <?php $nm = []; foreach ($pc['near_misses'] as $miss) { $nm[] = $miss['value'] . ' (record ' . $miss['record'] . ')'; } ?>
+                            <?= htmlspecialchars(implode('; ', $nm)) ?>.
+                            The citations on these records were never requested.
+                        </td>
+                    </tr>
+                <?php endif; ?>
             <?php endforeach; ?>
             </tbody>
         </table>
         <p style="color:#555;max-width:60em;">
             "New publications" counts only PMIDs not already contributed by an earlier cohort, so the
             column sums to the unique total. A cohort showing rows but zero new publications is
-            entirely overlapping with ones already counted &mdash; that is fine. A cohort reading
+            entirely overlapping with ones already counted &mdash; that is fine. "Publications here"
+            is that cohort counted on its own, independent of the others and of their order, so it
+            is the column to compare against a per-cohort figure from the source. A cohort reading
             <strong>ID not found here</strong> is the one to chase: this scholar's publications in
             that project were never requested, and nothing in the row accounting above reflects it.
             "Matching records" is shown as &mdash; for cohorts read over HTTP, where the module
